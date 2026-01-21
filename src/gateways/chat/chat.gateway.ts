@@ -11,8 +11,17 @@ import { Server, Socket } from 'socket.io';
 import { v4 as uuidv4 } from 'uuid';
 import { UsePipes, ValidationPipe } from '@nestjs/common';
 import { SendMessageDto, RoomActionDto } from './chat.dto';
+// import dotenv to load env variables from .env file
+import * as dotenv from 'dotenv';
+dotenv.config();
 
-@WebSocketGateway(80, {
+// Use ioredis to persist gateway maps
+import Redis from 'ioredis';
+
+// Initialize Redis client (defaults to localhost:6379 if REDIS_URL not set)
+const redis = process.env.REDIS_URL ? new Redis(process.env.REDIS_URL) : new Redis();
+
+@WebSocketGateway(Number.parseInt(process.env.GATWAY_PORT ?? '80', 10), {
   cors: { origin: '*' },
   namespace: '/chat',
 })
@@ -20,21 +29,84 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer()
   server: Server;
 
-  // roomId -> ownerSocketId
-  private roomOwners = new Map<string, string>();
-  // socketId -> roomId (for quick lookup)
-  private socketRooms = new Map<string, string>();
-  // socketId -> sender name
-  private socketNames = new Map<string, string>();
+  // Redis-backed helpers: roomOwners //roomId -> ownerSocketId
+  private async setRoomOwner(roomId: string, ownerSocketId: string) {
+    await redis.set(`roomOwners:${roomId}`, ownerSocketId);
+  }
+
+  private async getRoomOwner(roomId: string): Promise<string | null> {
+    return await redis.get(`roomOwners:${roomId}`);
+  }
+
+  private async deleteRoomOwner(roomId: string) {
+    await redis.del(`roomOwners:${roomId}`);
+  }
+
+  // socketRooms //// socketId -> roomId
+  private async setSocketRoom(socketId: string, roomId: string) {
+    await redis.set(`socketRooms:${socketId}`, roomId);
+  }
+
+  private async getSocketRoom(socketId: string): Promise<string | null> {
+    return await redis.get(`socketRooms:${socketId}`);
+  }
+
+  private async deleteSocketRoom(socketId: string) {
+    await redis.del(`socketRooms:${socketId}`);
+  }
+
+  // socketNames // socketId -> sender name
+  private async setSocketName(socketId: string, sender: string) {
+    await redis.set(`socketNames:${socketId}`, sender);
+  }
+
+  private async getSocketName(socketId: string): Promise<string | null> {
+    return await redis.get(`socketNames:${socketId}`);
+  }
+
+  private async deleteSocketName(socketId: string) {
+    await redis.del(`socketNames:${socketId}`);
+  }
+
+  // Centralized room-expired handling. Returns false if room doesn't exist/expired and performs cleanup.
+  private async ensureRoomValid(roomId: string, client?: Socket): Promise<boolean> {
+    const ownerId = await this.getRoomOwner(roomId);
+    if (ownerId) return true;
+    console.log('[Gateway] Room expired:', roomId);
+
+    // Emit error to requester
+    if (client) {
+      client.emit('room:error', { message: 'phòng này đã hết hạn' });
+    }
+
+    // Notify and disconnect all members
+    try {
+      this.server.to(roomId).emit('room:kick', { reason: 'room_expired' });
+      const sockets = await this.server.in(roomId).fetchSockets();
+      if (sockets && sockets.length) {
+        for (const s of sockets) {
+          try {
+            s.leave(roomId);
+          } catch {}
+          await this.deleteSocketRoom(s.id);
+        }
+      }
+    } catch (e) {
+      // swallow to avoid cascading errors
+    }
+
+    await this.deleteRoomOwner(roomId);
+    return false;
+  }
 
   handleConnection(@ConnectedSocket() client: Socket) {
     console.log('Client connected (gateway):', client.id);
   }
 
-   async handleDisconnect(@ConnectedSocket() client: Socket) {
+  async handleDisconnect(@ConnectedSocket() client: Socket) {
     console.log('Client disconnected (gateway):', client.id);
-    const roomId = this.socketRooms.get(client.id);
-    const sender = this.socketNames.get(client.id) || client.id;
+    const roomId = await this.getSocketRoom(client.id);
+    const sender = (await this.getSocketName(client.id)) || client.id;
     if (roomId) {
       // notify leave to room
       this.server
@@ -42,41 +114,44 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         .emit('room:member_left', { memberId: client.id, sender });
     }
 
-    if (!roomId) return;
+    if (!roomId) {
+      return;
+    }
 
     // If disconnecting client is the owner, kick everyone
-    const ownerId = this.roomOwners.get(roomId);
+    const ownerId = await this.getRoomOwner(roomId);
     if (ownerId && ownerId === client.id) {
       // notify and disconnect all members
       this.server
         .to(roomId)
         .emit('room:kick', { reason: 'owner_disconnected' });
       // Force all sockets in room to leave
-      const room = await this.server.in(roomId).fetchSockets()
+      const room = await this.server.in(roomId).fetchSockets();
 
       console.log('Owner disconnected, closing room:', room);
       if (room) {
-        for (const socketId of room) {
-          socketId.leave(roomId);
-          this.socketRooms.delete(socketId.id);
+        for (const socket of room) {
+          try {
+            socket.leave(roomId);
+          } catch {}
+          await this.deleteSocketRoom(socket.id);
         }
       }
-      this.roomOwners.delete(roomId);
+      await this.deleteRoomOwner(roomId);
     } else {
       // Non-owner just leaves
       client.leave(roomId);
-      this.socketRooms.delete(client.id);
     }
-
-    this.socketNames.delete(client.id);
+    await this.deleteSocketRoom(client.id);
+    await this.deleteSocketName(client.id);
   }
 
   @SubscribeMessage('room:create')
-  handleCreateRoom(@ConnectedSocket() client: Socket) {
+  async handleCreateRoom(@ConnectedSocket() client: Socket) {
     const roomId = uuidv4();
-    this.roomOwners.set(roomId, client.id);
+    await this.setRoomOwner(roomId, client.id);
     client.join(roomId);
-    this.socketRooms.set(client.id, roomId);
+    await this.setSocketRoom(client.id, roomId);
     // send room id back to creator
     client.emit('room:created', { roomId });
     console.log(`Room created ${roomId} by ${client.id}`);
@@ -84,22 +159,27 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage('room:join')
   @UsePipes(new ValidationPipe({ transform: true }))
-  handleJoinRoom(
+  async handleJoinRoom(
     @MessageBody() payload: RoomActionDto,
     @ConnectedSocket() client: Socket,
   ) {
     const { roomId, sender } = payload || ({} as RoomActionDto);
-    if (!roomId || !this.roomOwners.has(roomId)) {
+    if (!roomId) {
       client.emit('room:error', { message: 'Room not found' });
       return;
     }
+
+    // Ensure room exists in redis; if expired, this returns false and performs cleanup
+    const valid = await this.ensureRoomValid(roomId, client);
+    if (!valid) return;
+
     if (!sender) {
       client.emit('room:error', { message: 'Sender required' });
       return;
     }
-    this.socketNames.set(client.id, sender);
+    await this.setSocketName(client.id, sender);
     client.join(roomId);
-    this.socketRooms.set(client.id, roomId);
+    await this.setSocketRoom(client.id, roomId);
     client.emit('room:joined', { roomId });
     // notify room
     this.server
@@ -110,14 +190,18 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage('room:leave')
   @UsePipes(new ValidationPipe({ transform: true }))
-  handleLeaveRoom(
+  async handleLeaveRoom(
     @MessageBody() payload: RoomActionDto,
     @ConnectedSocket() client: Socket,
   ) {
     const { roomId, sender } = payload || ({} as RoomActionDto);
     if (!roomId) return;
+
+    const valid = await this.ensureRoomValid(roomId, client);
+    if (!valid) return;
+
     client.leave(roomId);
-    this.socketRooms.delete(client.id);
+    await this.deleteSocketRoom(client.id);
     this.server
       .to(roomId)
       .emit('room:member_left', { memberId: client.id, sender });
@@ -125,18 +209,22 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage('message')
   @UsePipes(new ValidationPipe({ transform: true }))
-  handleMessage(
+  async handleMessage(
     @MessageBody() payload: SendMessageDto,
     @ConnectedSocket() client: Socket,
   ) {
     // Only allow messages from clients actually in the room
-    const currentRoom = this.socketRooms.get(client.id);
+    const currentRoom = await this.getSocketRoom(client.id);
     if (!currentRoom || currentRoom !== payload.roomId) {
       client.emit('room:error', { message: 'Not in room' });
       return;
     }
+
+    const valid = await this.ensureRoomValid(payload.roomId, client);
+    if (!valid) return;
+
     const senderName =
-      this.socketNames.get(client.id) || payload.sender || client.id;
+      (await this.getSocketName(client.id)) || payload.sender || client.id;
     // Broadcast within the room
     this.server.to(payload.roomId).emit('message', {
       id: uuidv4(),
