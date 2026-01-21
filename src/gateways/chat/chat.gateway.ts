@@ -31,7 +31,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     console.log('Client connected (gateway):', client.id);
   }
 
-  handleDisconnect(@ConnectedSocket() client: Socket) {
+   async handleDisconnect(@ConnectedSocket() client: Socket) {
     console.log('Client disconnected (gateway):', client.id);
     const roomId = this.socketRooms.get(client.id);
     const sender = this.socketNames.get(client.id) || client.id;
@@ -52,16 +52,13 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         .to(roomId)
         .emit('room:kick', { reason: 'owner_disconnected' });
       // Force all sockets in room to leave
-      const room = this.server.sockets.adapter.rooms.get(roomId);
+      const room = await this.server.in(roomId).fetchSockets()
+
+      console.log('Owner disconnected, closing room:', room);
       if (room) {
         for (const socketId of room) {
-          const s = this.server.sockets.sockets.get(socketId);
-
-          if (s) {
-            s.leave(roomId);
-            this.socketRooms.delete(socketId);
-            s.disconnect(true);
-          }
+          socketId.leave(roomId);
+          this.socketRooms.delete(socketId.id);
         }
       }
       this.roomOwners.delete(roomId);
