@@ -9,4 +9,20 @@ export class SendMessageDto {
   @IsNotEmpty()
   @MaxLength(1000)
   text!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  sender!: string;
+}
+
+export class RoomActionDto {
+  @IsUUID()
+  @IsNotEmpty()
+  roomId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  sender!: string;
 }
