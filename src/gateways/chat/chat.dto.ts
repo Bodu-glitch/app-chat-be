@@ -26,3 +26,13 @@ export class RoomActionDto {
   @MaxLength(100)
   sender!: string;
 }
+
+export class KickMemberDto {
+  @IsUUID()
+  @IsNotEmpty()
+  roomId!: string;
+
+  @IsString()
+  @IsNotEmpty()
+  targetSocketId!: string;
+}
